@@ -1,10 +1,11 @@
+import base64
+import binascii
+import http.client
 import os
 import re
-import base64
 import time
-import http.client
-import urllib.request
 import urllib.error
+import urllib.request
 from datetime import datetime
 
 BASE_URL = "https://android.googlesource.com/kernel/common/+/refs/heads"
@@ -25,12 +26,8 @@ TARGETS = {
     ("android17", "6.18"): ("2026-04", None,       ""),
 }
 
-import binascii
-
-ERRORS = (urllib.error.HTTPError, urllib.error.URLError,
-          TimeoutError, http.client.RemoteDisconnected,
-          http.client.HTTPException,
-          ConnectionResetError, OSError, binascii.Error)
+RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
+RETRYABLE_ERRORS = (OSError, http.client.HTTPException, binascii.Error, UnicodeError)
 
 
 def get_end_date(end: str | None) -> str:
@@ -56,16 +53,21 @@ def make_date_range(start: str, end: str) -> list[str]:
 
 
 def try_fetch(url: str, attempts: int = 3) -> str | None:
-    """尝试请求一个 URL，瞬时失败自动重试，最终失败返回 None"""
+    """抓取 Gitiles 文件，仅在文件确实不存在时返回 None。"""
     for attempt in range(1, attempts + 1):
         try:
             with urllib.request.urlopen(url, timeout=20) as resp:
-                return base64.b64decode(resp.read()).decode("utf-8", errors="replace")
-        except ERRORS:
-            if attempt == attempts:
+                encoded = b"".join(resp.read().split())
+                return base64.b64decode(encoded, validate=True).decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            if exc.code in {404, 410}:
                 return None
-            time.sleep(attempt)
-    return None
+            if exc.code not in RETRYABLE_HTTP_CODES or attempt == attempts:
+                raise RuntimeError(f"{url}: HTTP {exc.code}") from exc
+        except RETRYABLE_ERRORS as exc:
+            if attempt == attempts:
+                raise RuntimeError(f"{url}: {exc}") from exc
+        time.sleep(attempt)
 
 
 def fetch_makefile(android_ver: str, kernel_ver: str, date: str,
@@ -82,7 +84,6 @@ def fetch_makefile(android_ver: str, kernel_ver: str, date: str,
         text = try_fetch(url)
         if text is not None:
             return text
-        time.sleep(0.3)
     return None
 
 
@@ -97,7 +98,7 @@ def parse_version(makefile_text: str) -> tuple[str, str, str] | None:
     """从 Makefile 提取 VERSION, PATCHLEVEL, SUBLEVEL"""
     vals = {}
     for key in ("VERSION", "PATCHLEVEL", "SUBLEVEL"):
-        m = re.search(rf"^{key}\s*=\s*(\d+)", makefile_text, re.MULTILINE)
+        m = re.search(rf"^{key}[ \t]*=[ \t]*(\d+)[ \t]*\r?$", makefile_text, re.MULTILINE)
         if not m:
             return None
         vals[key] = m.group(1)

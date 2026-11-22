@@ -14,11 +14,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: update-data
+  group: update-data-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   update-data:
+    if: github.ref_type == 'branch'
     runs-on: ubuntu-24.04
     steps:
       # GITHUB_TOKEN 永远无法推送 .github/workflows 变更（官方不提供
@@ -37,11 +38,15 @@ jobs:
         working-directory: scripts
         run: |
           # Exit 0 = data changed, 2 = no changes, 1 = real error
-          python update_data.py && exit_code=0 || exit_code=$?
-          if [ $exit_code -eq 1 ]; then
-            echo "::error::update_data.py failed with an error"
-            exit 1
-          fi
+          exit_code=0
+          python update_data.py || exit_code=$?
+          case "$exit_code" in
+            0|2) ;;
+            *)
+              echo "::error::update_data.py failed (exit $exit_code)"
+              exit "$exit_code"
+              ;;
+          esac
 
       - name: Refresh custom workflow choices
         working-directory: scripts
@@ -60,6 +65,5 @@ jobs:
             echo "No data changes to commit."
           else
             git commit -m "chore: update GKI kernel version data"
-            git pull --rebase --autostash origin main
-            git push
+            git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
           fi

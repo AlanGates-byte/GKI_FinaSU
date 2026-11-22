@@ -1115,26 +1115,25 @@ jobs:
           # 避免多版本同名散文件（Image/anykernel.sh...）在 Release 上冲突报错；
           # 上传全部模式（目录内已有 zip + img）保持逐文件上传，互不影响。
           # --clobber 保证 job 重跑时同名资产覆盖而非报错。
+          shopt -s nullglob
           for dir in ./downloaded-artifacts/*/; do
-            [ -d "$dir" ] || continue
             dir="${dir%/}"
             case "$dir/" in
               *-Build-Logs/|*-Rejects/|*Manager*/|*susfs-*/|*nomount-*/) continue ;;
             esac
-            # 只处理内核刷入包：仅上传模式含 anykernel.sh，上传全部模式含 *-AnyKernel3.zip
-            if [ ! -f "$dir/anykernel.sh" ] && ! ls "$dir"/*-AnyKernel3.zip >/dev/null 2>&1; then
-              continue
-            fi
-            if ! ls "$dir"*.zip >/dev/null 2>&1; then
-              (cd "$dir" && zip -r -q -9 "$(basename "$dir").zip" .)
-              echo "上传 $(basename "$dir").zip..."
-              gh release upload "$NEW_TAG" "$dir/$(basename "$dir").zip" --clobber
-            else
-              for file in "$dir"*; do
+            packages=("$dir"/*-AnyKernel3.zip)
+            if (( ${#packages[@]} > 0 )); then
+              for file in "${packages[@]}" "$dir"/*.img; do
                 [ -f "$file" ] || continue
                 echo "上传 $file..."
                 gh release upload "$NEW_TAG" "$file" --clobber
               done
+            elif [[ -f "$dir/anykernel.sh" ]]; then
+              package="$RUNNER_TEMP/$(basename "$dir").zip"
+              rm -f -- "$package"
+              (cd "$dir" && zip -r -q -9 "$package" .)
+              echo "上传 $package..."
+              gh release upload "$NEW_TAG" "$package" --clobber
             fi
           done
 

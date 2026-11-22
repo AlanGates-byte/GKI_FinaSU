@@ -210,11 +210,12 @@ jobs:
           AVBTOOL=$GITHUB_WORKSPACE/kernel-build-tools/linux-x86/bin/avbtool
           MKBOOTIMG=$GITHUB_WORKSPACE/mkbootimg/mkbootimg.py
           UNPACK_BOOTIMG=$GITHUB_WORKSPACE/mkbootimg/unpack_bootimg.py
-          BOOT_SIGN_KEY_PATH=$GITHUB_WORKSPACE/kernel-build-tools/linux-x86/share/avb/testkey_rsa2048.pem
+          BOOT_SIGN_KEY_PATH=$RUNNER_TEMP/boot-signing-key.pem
           EOF
 
           mkdir -p "$GITHUB_WORKSPACE/git-repo"
-          curl -L https://storage.googleapis.com/git-repo-downloads/repo -o "$GITHUB_WORKSPACE/git-repo/repo"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 60 \
+            https://storage.googleapis.com/git-repo-downloads/repo -o "$GITHUB_WORKSPACE/git-repo/repo"
           chmod 0755 "$GITHUB_WORKSPACE/git-repo/repo"
           echo "$GITHUB_WORKSPACE/git-repo" >> "$GITHUB_PATH"
           echo "REPO=$GITHUB_WORKSPACE/git-repo/repo" >> $GITHUB_ENV
@@ -232,13 +233,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ccache python3 git curl build-essential libssl-dev bison flex libelf-dev dwarves lz4
 
-      - name: 配置 ccache
+      - name: 设置构建缓存目录
         run: |
           mkdir -p ~/.cache/bazel
-          ccache --version
-          ccache --max-size=2G
-          ccache --set-config=compression=true
-          echo "CCACHE_DIR=$HOME/.ccache" >> $GITHUB_ENV
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
 
       - name: 恢复 ccache 缓存
         uses: actions/cache@v5
@@ -247,6 +245,12 @@ jobs:
           key: ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-ccache-${{ github.sha }}
           restore-keys: |
             ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-ccache-
+
+      - name: 应用 ccache 设置
+        run: |
+          ccache --version
+          ccache --max-size=2G
+          ccache --set-config=compression=true
 
       # 仅 6.1+ 走 bazel 构建，持久化 --disk_cache 目录以加速后续构建
       - name: 恢复 bazel 磁盘缓存
@@ -259,27 +263,6 @@ jobs:
             ${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.sub_level }}-bazel-
             ${{ inputs.android_version }}-${{ inputs.kernel_version }}-bazel-
           
-      - name: 缓存工具链
-        id: cache-toolchain
-        uses: actions/cache@v5
-        with:
-          path: |
-            kernel-build-tools
-            mkbootimg
-          key: toolchain-${{ runner.os }}-v1
-
-      - name: 下载工具链
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
-        run: |
-          AOSP_MIRROR=https://android.googlesource.com
-          BRANCH=main-kernel-build-2024
-          git clone $AOSP_MIRROR/kernel/prebuilts/build-tools -b $BRANCH --depth 1 kernel-build-tools
-          git clone $AOSP_MIRROR/platform/system/tools/mkbootimg -b $BRANCH --depth 1 mkbootimg
-
-      - name: 生成签名密钥
-        run: |
-          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 > $BOOT_SIGN_KEY_PATH
-
       - name: 配置 Git
         run: |
           git config --global user.name "BuildBot"
@@ -413,6 +396,7 @@ jobs:
           git clone https://github.com/Numbersf/Action-Build.git --depth=1
 
       - name: 初始化并同步内核源码
+        shell: bash
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           git clone https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-6.4.1.git gcc
@@ -420,44 +404,46 @@ jobs:
           FORMATTED_BRANCH="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${{ inputs.os_patch_level }}"
           echo "初始化 repo，分支: common-${FORMATTED_BRANCH}"
 
-          $REPO init --depth=1 -u https://android.googlesource.com/kernel/manifest -b common-${FORMATTED_BRANCH} --repo-rev=v2.16
+          "$REPO" init --depth=1 -u https://android.googlesource.com/kernel/manifest -b "common-${FORMATTED_BRANCH}" --repo-rev=v2.16
 
-          REMOTE_BRANCH=$(git ls-remote https://android.googlesource.com/kernel/common ${FORMATTED_BRANCH})
+          COMMON_URL=https://android.googlesource.com/kernel/common
+          ACTIVE_REF="refs/heads/$FORMATTED_BRANCH"
+          DEPRECATED_REF="refs/heads/deprecated/$FORMATTED_BRANCH"
+          BRANCH_REFS=$(git ls-remote --heads "$COMMON_URL" "$ACTIVE_REF" "$DEPRECATED_REF")
+          REMOTE_BRANCH=$(awk -v ref="$ACTIVE_REF" '$2 == ref {print $2}' <<< "$BRANCH_REFS")
           DEFAULT_MANIFEST_PATH=.repo/manifests/default.xml
 
-          if grep -q deprecated <<< $REMOTE_BRANCH; then
-            echo "检测到已弃用的分支: $FORMATTED_BRANCH"
-            sed -i "s/\"${FORMATTED_BRANCH}\"/\"deprecated\/${FORMATTED_BRANCH}\"/g" $DEFAULT_MANIFEST_PATH
-          elif [[ -z "$REMOTE_BRANCH" ]]; then
-            echo "分支已被上游删除: ${FORMATTED_BRANCH}，回退到该月最新 ASB tag"
-            LATEST_R=$(git ls-remote https://android.googlesource.com/kernel/common "refs/tags/${FORMATTED_BRANCH}_r*" \
-              | grep -v '\^{}' \
-              | sed 's/.*_r//' \
-              | sort -n | tail -1)
-            if [[ -z "$LATEST_R" ]]; then
-              echo "::error::上游分支与月度 tag 均不存在: ${FORMATTED_BRANCH}"
-              exit 1
+          if [[ -z "$REMOTE_BRANCH" ]]; then
+            REMOTE_BRANCH=$(awk -v ref="$DEPRECATED_REF" '$2 == ref {print $2}' <<< "$BRANCH_REFS")
+            if [[ -n "$REMOTE_BRANCH" ]]; then
+              MANIFEST_REVISION="${REMOTE_BRANCH#refs/heads/}"
+            else
+              REMOTE_BRANCH=$(git ls-remote --tags --refs "$COMMON_URL" "refs/tags/${FORMATTED_BRANCH}_r*" \
+                | awk '$2 ~ /_r[0-9]+$/ {print $2}' | sort -V | tail -n 1)
+              if [[ -z "$REMOTE_BRANCH" ]]; then
+                echo "::error::上游分支与月度 tag 均不存在: $FORMATTED_BRANCH"
+                exit 1
+              fi
+              MANIFEST_REVISION="$REMOTE_BRANCH"
             fi
-            LATEST_TAG="${FORMATTED_BRANCH}_r${LATEST_R}"
-            echo "使用 tag: ${LATEST_TAG}"
-            REMOTE_BRANCH="refs/tags/${LATEST_TAG}"
-            sed -i "s/\"${FORMATTED_BRANCH}\"/\"refs\/tags\/${LATEST_TAG}\"/g" $DEFAULT_MANIFEST_PATH
+            sed -Ei "s|\"(refs/heads/)?${FORMATTED_BRANCH}\"|\"${MANIFEST_REVISION}\"|g" "$DEFAULT_MANIFEST_PATH"
           fi
+          echo "内核源码引用: $REMOTE_BRANCH"
 
           # repo sync 支持断点续传：单次限时 20 分钟，超时或失败后清理残留进程重试，
           # 已同步完成的项目在下次尝试中自动跳过；防止上游连接停滞挂满整个 job 时限
           SYNC_OK=false
           for SYNC_ATTEMPT in 1 2 3; do
             echo "==> repo sync 第 ${SYNC_ATTEMPT}/3 次尝试"
-            if timeout --kill-after=30 20m $REPO --trace sync -c -j$(nproc --all) --no-tags --fail-fast; then
+            if timeout --kill-after=30 20m "$REPO" --trace sync -c -j"$(nproc --all)" --no-tags --fail-fast; then
               SYNC_OK=true
               break
             fi
             # 可恢复的重试只写日志；连续三次失败仍由下方 error 注解报告
-            echo "repo sync 重试：第 ${SYNC_ATTEMPT}/3 次同步失败或超时，清理残留 git 进程后重试"
-            pkill -9 -f 'git-remote-https' 2>/dev/null || true
-            pkill -9 -f 'android\.googlesource\.com' 2>/dev/null || true
-            sleep 10
+            echo "repo sync 第 ${SYNC_ATTEMPT}/3 次同步失败或超时"
+            if [ "$SYNC_ATTEMPT" -lt 3 ]; then
+              sleep 10
+            fi
           done
           if [ "$SYNC_OK" != "true" ]; then
             echo "::error::repo sync 连续 3 次尝试均失败（上游连接停滞或不可用）"
@@ -476,8 +462,11 @@ jobs:
             if [ -d "$KLEAF_DIR" ] && [ ! -f "$KLEAF_DIR/BUILD.bazel" ]; then
               PROJECT_DIR="${KLEAF_DIR%/kleaf}"
               echo "::warning title=repo sync 完整性守卫::$KLEAF_DIR 缺少 BUILD.bazel，检出不完整，重新同步 $PROJECT_DIR"
-              timeout --kill-after=30 20m $REPO sync -c --force-sync --fail-fast "$PROJECT_DIR" \
-                || echo "::warning title=repo sync 完整性守卫::重同步 $PROJECT_DIR 失败，继续构建"
+              timeout --kill-after=30 20m "$REPO" sync -c --force-sync --fail-fast "$PROJECT_DIR"
+              if [ ! -f "$KLEAF_DIR/BUILD.bazel" ]; then
+                echo "::error::$KLEAF_DIR 重同步后仍缺少 BUILD.bazel"
+                exit 1
+              fi
             fi
           done
 
@@ -485,13 +474,19 @@ jobs:
 
       - name: 提取实际子版本号
         run: |
-          ACTUAL_SUBLEVEL="${{ inputs.sub_level }}"
-          if [[ -f "$KERNEL_ROOT/common/Makefile" ]]; then
-            EXTRACTED=$(grep '^SUBLEVEL = ' "$KERNEL_ROOT/common/Makefile" | awk '{print $3}')
-            [[ -n "$EXTRACTED" ]] && ACTUAL_SUBLEVEL="$EXTRACTED"
+          ACTUAL_SUBLEVEL=$(awk -F '=' '/^SUBLEVEL[[:space:]]*=/ {
+            gsub(/[[:space:]]/, "", $2); print $2; exit
+          }' "$KERNEL_ROOT/common/Makefile")
+          if [[ ! "$ACTUAL_SUBLEVEL" =~ ^[0-9]+$ ]]; then
+            echo "::error::无法从内核 Makefile 读取实际 SUBLEVEL"
+            exit 1
           fi
-          echo "ACTUAL_SUBLEVEL=$ACTUAL_SUBLEVEL" >> $GITHUB_ENV
-          echo "实际子版本号: $ACTUAL_SUBLEVEL"
+          KERNEL_SOURCE_COMMIT=$(git -C "$KERNEL_ROOT/common" rev-parse HEAD)
+          {
+            echo "ACTUAL_SUBLEVEL=$ACTUAL_SUBLEVEL"
+            echo "KERNEL_SOURCE_COMMIT=$KERNEL_SOURCE_COMMIT"
+          } >> "$GITHUB_ENV"
+          echo "实际子版本号: $ACTUAL_SUBLEVEL，内核源码提交: $KERNEL_SOURCE_COMMIT"
           if [[ "${{ inputs.sub_level }}" == "X" ]]; then
             CONFIG="${{ inputs.android_version }}-${{ inputs.kernel_version }}-${ACTUAL_SUBLEVEL}"
             echo "CONFIG=$CONFIG" >> $GITHUB_ENV
@@ -499,6 +494,10 @@ jobs:
             echo "LTS 构建: 产物命名使用实际子版本号 $ACTUAL_SUBLEVEL"
           else
             NAME_SUBLEVEL="${{ inputs.sub_level }}"
+            if [[ "$NAME_SUBLEVEL" != "$ACTUAL_SUBLEVEL" ]]; then
+              echo "::error::请求的子版本号 $NAME_SUBLEVEL 与源码 $REMOTE_BRANCH 的实际子版本号 $ACTUAL_SUBLEVEL 不同"
+              exit 1
+            fi
           fi
           echo "NAME_SUBLEVEL=$NAME_SUBLEVEL" >> $GITHUB_ENV
 
@@ -891,6 +890,17 @@ jobs:
           KERNEL_VER="${{ inputs.kernel_version }}"
           SLOT="${{ inputs.droidspaces }}"
 
+          droidspaces_unavailable() {
+            if [[ "$SKIP_INCOMPATIBLE" == true ]]; then
+              echo "::warning title=Droidspaces 已跳过::$1"
+              echo "DROIDSPACES_SKIPPED=true" >> "$GITHUB_ENV"
+              echo "> 已跳过 Droidspaces：$1" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::$1" >&2
+            exit 1
+          }
+
           # 678 -> 6_7_8, 123 -> 1_2_3, 345 -> 3_4_5
           SLOT_NAME=$(echo "$SLOT" | sed 's/\(.\)/\1_/g; s/_$//')
           echo "应用 Droidspaces SYSVIPC kABI 修复补丁 (槽位: $SLOT / $SLOT_NAME)..."
@@ -902,35 +912,27 @@ jobs:
               PATCH_FILE="$DROIDSPACES_PATCHES/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_${SLOT_NAME}.patch"
               ;;
             *)
-              echo "::warning::Droidspaces: 未适配的内核版本 $KERNEL_VER，跳过补丁"
-              exit 0
+              droidspaces_unavailable "内核 $KERNEL_VER 缺少适配的 kABI 补丁"
               ;;
           esac
-          if [ ! -f "$PATCH_FILE" ]; then
-            if [ "$SKIP_INCOMPATIBLE" = "true" ]; then
-              echo "::warning title=Droidspaces 已跳过::未找到补丁文件 $PATCH_FILE，已跳过 Droidspaces 功能"
-              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-                echo "" >> "$GITHUB_STEP_SUMMARY"
-                echo "> ⏭️ **Droidspaces（虚拟化支持）** 已自动跳过：未找到补丁文件 $PATCH_FILE（构建未中断）" >> "$GITHUB_STEP_SUMMARY"
-              fi
-              echo "DROIDSPACES_SKIPPED=true" >> "$GITHUB_ENV"
-              exit 0
+          patches=("$PATCH_FILE")
+          if [[ "$KERNEL_VER" == 5.10 ]]; then
+            patches+=("$DROIDSPACES_PATCHES/below-kernel-6.12/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch")
+          fi
+          applied=()
+          for kabi_patch in "${patches[@]}"; do
+            if git apply --reverse --check "$kabi_patch" 2>/dev/null; then
+              echo "kABI 补丁已存在: $kabi_patch"
+            elif git apply "$kabi_patch"; then
+              applied+=("$kabi_patch")
+            else
+              # git apply 对单个补丁是原子的；仅撤回本步骤已经写入的前序补丁。
+              for ((i=${#applied[@]}-1; i>=0; i--)); do
+                git apply --reverse "${applied[i]}" || exit 1
+              done
+              droidspaces_unavailable "kABI 补丁无法完整应用: $kabi_patch"
             fi
-            echo "::error::未找到 Droidspaces 补丁文件: $PATCH_FILE"
-            exit 1
-          fi
-          if ! patch -p1 --forward < "$PATCH_FILE"; then
-            echo "::warning::SYSVIPC kABI 补丁应用失败，可能已应用或上下文不匹配"
-          fi
-
-          # 5.10 及以下还需要 POSIX_MQUEUE 的 kABI 修复
-          if [ "$KERNEL_VER" = "5.10" ]; then
-            echo "应用 Droidspaces POSIX_MQUEUE kABI 修复补丁 (5.10)..."
-            POSIX_PATCH="$DROIDSPACES_PATCHES/below-kernel-6.12/002.5.10_or_lower_use_android_abi_padding_for_posix_mqueue.patch"
-            if ! patch -p1 --forward < "$POSIX_PATCH"; then
-              echo "::warning::POSIX_MQUEUE kABI 补丁应用失败，可能已应用或上下文不匹配"
-            fi
-          fi
+          done
 
           # Android 16 / 6.12 的 rust_binder.ko 在启用 IPC_NS 后会引用
           # init_ipc_ns 与 put_ipc_ns，但当前 AOSP common 分支尚未导出这两个符号。
@@ -1690,6 +1692,7 @@ jobs:
       - name: 配置内核选项
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
+          # SYSVIPC、POSIX_MQUEUE、IPC_NS 由 Droidspaces 在 kABI 补丁就绪后启用。
           cat >> "$DEFCONFIG" << 'EOF'
           CONFIG_KALLSYMS_ALL=y
           CONFIG_TMPFS_XATTR=y
@@ -1783,12 +1786,9 @@ jobs:
           CONFIG_BLK_CGROUP=y
           CONFIG_NAMESPACES=y
           CONFIG_UTS_NS=y
-          CONFIG_IPC_NS=y
           CONFIG_PID_NS=y
           CONFIG_NET_NS=y
           CONFIG_USER_NS=y
-          CONFIG_POSIX_MQUEUE=y
-          CONFIG_SYSVIPC=y
           CONFIG_DEVTMPFS=y
           CONFIG_DEVTMPFS_MOUNT=y
           CONFIG_SECCOMP=y
@@ -2013,9 +2013,42 @@ jobs:
             fi
           fi
           
+      - name: 准备内核编译配置
+        working-directory: ${{ env.KERNEL_ROOT }}
+        env:
+          ANDROID_VERSION: ${{ inputs.android_version }}
+          KERNEL_VERSION: ${{ inputs.kernel_version }}
+        run: |
+          BUILD_CONFIG_PATH=common/build.config.gki.aarch64
+          if [[ -f "$BUILD_CONFIG_PATH" ]]; then
+            sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/; /MODULES_ORDER=android\/gki_aarch64_modules/d; /KMI_SYMBOL_LIST_STRICT_MODE/d' "$BUILD_CONFIG_PATH"
+          fi
+
+          if [[ -f build/build.sh ]]; then
+            KERNEL_BUILD_BACKEND=legacy
+            KERNEL_IMAGE_DIR="$KERNEL_ROOT/out/$ANDROID_VERSION-$KERNEL_VERSION/dist"
+          else
+            KERNEL_BUILD_BACKEND=kleaf
+            KERNEL_IMAGE_DIR="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64"
+            FRAG=common/arch/arm64/configs/ksu.fragment
+            # 基准保留原设置，fragment 记录显式修改；编译重试共用同一份 fragment。
+            python3 "$GITHUB_WORKSPACE/scripts/kleaf_fixes/build_defconfig_fragment.py" \
+              "$DEFCONFIG.orig" "$DEFCONFIG" "$FRAG"
+            cp "$DEFCONFIG.orig" "$DEFCONFIG"
+            echo "=== KSU Fragment 内容 ==="
+            cat "$FRAG"
+          fi
+
+          {
+            echo "KERNEL_BUILD_BACKEND=$KERNEL_BUILD_BACKEND"
+            echo "KERNEL_IMAGE_DIR=$KERNEL_IMAGE_DIR"
+          } >> "$GITHUB_ENV"
+
       - name: 编译内核
         id: compile_kernel
         uses: nick-fields/retry@v4
+        env:
+          KERNEL_VERSION: ${{ inputs.kernel_version }}
         with:
           shell: bash
           timeout_minutes: 30
@@ -2038,49 +2071,8 @@ jobs:
             LOG_FILE="$LOG_DIR/compile-attempt-${ATTEMPT}.log"
 
             set -o pipefail
-            {
-              echo "编译尝试: $ATTEMPT"
-              echo "开始时间: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-              echo "当前 KSU 最新提交日期: ${KSU_LATEST_COMMIT_DATE}"
-              echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE}"
-              set -ex
-              cd "$KERNEL_ROOT"
-
-              sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' ./common/build.config.gki.aarch64
-              sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' ./common/build.config.gki.aarch64
-              sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' ./common/build.config.gki.aarch64
-
-              if [ -f "build/build.sh" ]; then
-                LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh CC="/usr/bin/ccache clang" || exit 1
-                strings "out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist/Image" | grep 'Linux version'
-              else
-                # 提取 gki_defconfig 修改到 fragment，避免 bazel trim 检查失败
-                FRAG="common/arch/arm64/configs/ksu.fragment"
-                diff "$DEFCONFIG.orig" "$DEFCONFIG" | grep '^>' | sed 's/^> //; s/^[[:space:]]*//' > "$FRAG" || true
-                cp "$DEFCONFIG.orig" "$DEFCONFIG"
-                echo "=== KSU Fragment 内容 ==="
-                cat "$FRAG"
-                echo "========================="
-                FRAG_FLAG=""
-                if [ -s "$FRAG" ]; then
-                  FRAG_FLAG="--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment"
-                fi
-                LTO_FLAG="--lto=thin"
-                # 6.12 及更新的 GKI 在 bazel 下固定 none
-                KVER_NUM="${{ inputs.kernel_version }}"
-                if [ "$(printf '%s\n' "6.12" "$KVER_NUM" | sort -V | head -1)" = "6.12" ]; then
-                  LTO_FLAG="--lto=none"
-                fi
-                tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
-                strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
-              fi
-
-              echo "当前 KSU 最新提交日期: ${KSU_LATEST_COMMIT_DATE}"
-              echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE}"
-              echo "如果日期不同或相差过远则补丁失效、编译失败"
-            } 2>&1 | tee "$LOG_FILE"
-
-            BUILD_STATUS=${PIPESTATUS[0]}
+            BUILD_STATUS=0
+            bash "$GITHUB_WORKSPACE/scripts/build_kernel.sh" "$ATTEMPT" 2>&1 | tee "$LOG_FILE" || BUILD_STATUS=$?
             {
               echo "结束时间: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
               echo "退出码: $BUILD_STATUS"
@@ -2099,6 +2091,10 @@ jobs:
           {
             echo "Android 版本: ${{ inputs.android_version }}"
             echo "内核版本: ${{ inputs.kernel_version }}.${{ inputs.sub_level }}"
+            echo "实际子版本号: $ACTUAL_SUBLEVEL"
+            echo "源码引用: $REMOTE_BRANCH"
+            echo "内核源码提交: $KERNEL_SOURCE_COMMIT"
+            echo "构建后端: $KERNEL_BUILD_BACKEND"
             echo "安全补丁级别: ${{ inputs.os_patch_level }}"
             echo "KernelSU 变体: ${{ inputs.ksu_variant }}"
             echo "配置名称: ${CONFIG:-未知}"
@@ -2125,85 +2121,52 @@ jobs:
           retention-days: 7
           compression-level: 9
 
-      - name: 准备 Boot 镜像
-        run: |
-          mkdir -p bootimgs
-
-          if [ "${{ inputs.android_version }}" == "android12" ] || [ "${{ inputs.android_version }}" == "android13" ]; then
-            SRC_DIR="$KERNEL_ROOT/out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist"
-          else
-            SRC_DIR="$KERNEL_ROOT/bazel-bin/common/kernel_aarch64"
-          fi
-
-          cp "$SRC_DIR/Image" ./bootimgs/
-          cp "$SRC_DIR/Image.lz4" ./bootimgs/
-          cp "$SRC_DIR/Image" ./
-          cp "$SRC_DIR/Image.lz4" ./
-          gzip -n -k -f -9 ./Image > ./Image.gz
-
       - name: 创建 AnyKernel3 压缩包
         if: inputs.artifact_upload_mode == '上传全部'
+        working-directory: ${{ env.ANYKERNEL3 }}
         run: |
-          cd "$ANYKERNEL3"
-          ZIP_NAME="${AK3_NAME}-AnyKernel3.zip"
-          mv ../Image ./Image
-          zip -r "../$ZIP_NAME" ./*
+          cp "$KERNEL_IMAGE_DIR/Image" ./Image
+          zip -r "$GITHUB_WORKSPACE/${AK3_NAME}-AnyKernel3.zip" ./*
 
       - name: 整理 AnyKernel3 刷入包 (仅上传模式)
         if: inputs.artifact_upload_mode != '上传全部'
         run: |
-          mv ./Image "$ANYKERNEL3/Image"
-          mkdir -p "$GITHUB_WORKSPACE/AnyKernel3-package"
-          cp -a "$ANYKERNEL3/." "$GITHUB_WORKSPACE/AnyKernel3-package/"
+          cp "$KERNEL_IMAGE_DIR/Image" "$ANYKERNEL3/Image"
+          mkdir -p AnyKernel3-package
+          cp -a "$ANYKERNEL3/." AnyKernel3-package/
 
-      - name: 构建 Boot 镜像 (Android 12)
-        if: inputs.android_version == 'android12'
-        working-directory: bootimgs
+      - name: 缓存 Boot 打包工具
+        if: inputs.artifact_upload_mode == '上传全部'
+        id: cache-toolchain
+        uses: actions/cache@v5
+        with:
+          path: |
+            kernel-build-tools
+            mkbootimg
+          key: toolchain-${{ runner.os }}-v1
+
+      - name: 下载 Boot 打包工具
+        if: inputs.artifact_upload_mode == '上传全部' && steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
-          GKI_URL=https://dl.google.com/android/gki/gki-certified-boot-android12-5.10-${{ inputs.os_patch_level }}_${{ inputs.revision }}.zip
-          FALLBACK_URL=https://dl.google.com/android/gki/gki-certified-boot-android12-5.10-2023-01_r1.zip
+          AOSP_MIRROR=https://android.googlesource.com
+          BRANCH=main-kernel-build-2024
+          git clone "$AOSP_MIRROR/kernel/prebuilts/build-tools" -b "$BRANCH" --depth 1 kernel-build-tools
+          git clone "$AOSP_MIRROR/platform/system/tools/mkbootimg" -b "$BRANCH" --depth 1 mkbootimg
 
-          status=$(curl -sL -w "%{http_code}" "$GKI_URL" -o /dev/null)
-          if [ "$status" = "200" ]; then
-            curl -Lo gki-kernel.zip "$GKI_URL"
-          else
-            curl -Lo gki-kernel.zip "$FALLBACK_URL"
-          fi
-
-          unzip gki-kernel.zip && rm gki-kernel.zip
-          $UNPACK_BOOTIMG --boot_img="$(pwd)/boot-5.10.img"
-
-          gzip -n -k -f -9 ./Image > ./Image.gz
-
-          $MKBOOTIMG --header_version 4 --kernel Image --output boot.img --ramdisk out/ramdisk --os_version 12.0.0 --os_patch_level "${{ inputs.os_patch_level }}"
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.gz --output boot-gz.img --ramdisk out/ramdisk --os_version 12.0.0 --os_patch_level "${{ inputs.os_patch_level }}"
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-gz.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-gz.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-gz.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.lz4 --output boot-lz4.img --ramdisk out/ramdisk --os_version 12.0.0 --os_patch_level "${{ inputs.os_patch_level }}"
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-lz4.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-lz4.img
-
-      - name: 构建 Boot 镜像 (Android 13+)
-        if: inputs.android_version == 'android13' || inputs.android_version == 'android14' || inputs.android_version == 'android15' || inputs.android_version == 'android16' || inputs.android_version == 'android17'
-        working-directory: bootimgs
+      - name: 生成签名密钥
+        if: inputs.artifact_upload_mode == '上传全部'
         run: |
-          gzip -n -k -f -9 ./Image > ./Image.gz
+          umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 > "$BOOT_SIGN_KEY_PATH"
 
-          $MKBOOTIMG --header_version 4 --kernel Image --output boot.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.gz --output boot-gz.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-gz.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-gz.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-gz.img
-
-          $MKBOOTIMG --header_version 4 --kernel Image.lz4 --output boot-lz4.img
-          $AVBTOOL add_hash_footer --partition_name boot --partition_size $((64 * 1024 * 1024)) --image boot-lz4.img --algorithm SHA256_RSA2048 --key $BOOT_SIGN_KEY_PATH
-          cp ./boot-lz4.img ../${{ inputs.android_version }}-${{ inputs.kernel_version }}.${NAME_SUBLEVEL}-${{ inputs.os_patch_level }}-boot-lz4.img
+      - name: 构建 Boot 镜像
+        if: inputs.artifact_upload_mode == '上传全部'
+        env:
+          ANDROID_VERSION: ${{ inputs.android_version }}
+          KERNEL_VERSION: ${{ inputs.kernel_version }}
+          OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+          REVISION: ${{ inputs.revision }}
+        run: bash scripts/package_boot_images.sh
 
       - name: 收集补丁冲突文件
         if: always()
@@ -2248,6 +2211,7 @@ jobs:
           path: |
             *AnyKernel3.zip
             *.img
+          if-no-files-found: error
           compression-level: 9
 
       - name: 上传补丁冲突文件

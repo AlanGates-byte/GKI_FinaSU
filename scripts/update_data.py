@@ -14,6 +14,13 @@ from gki_fetch import (
 )
 
 
+def read_version(text: str, kernel_ver: str, branch: str) -> str:
+    version = parse_version(text)
+    if version is None or ".".join(version[:2]) != kernel_ver:
+        raise ValueError(f"{branch}: Makefile 中的内核版本无效或与 {kernel_ver} 不符")
+    return ".".join(version)
+
+
 def update_target(android_ver: str, kernel_ver: str,
                   date_start: str, date_end: str | None,
                   dep_cutoff: str) -> bool:
@@ -55,13 +62,7 @@ def update_target(android_ver: str, kernel_ver: str,
                 print("not found, skip")
                 continue
 
-            ver = parse_version(text)
-            if ver is None:
-                print("parse failed, skip")
-                continue
-
-            version, patchlevel, sublevel = ver
-            detail = f"{version}.{patchlevel}.{sublevel}"
+            detail = read_version(text, kernel_ver, label)
             entries.append({"date": date, "kernel": detail})
             changed = True
             print(f"-> {detail}")
@@ -77,19 +78,14 @@ def update_target(android_ver: str, kernel_ver: str,
     if lts_text is None:
         print("not found, skip")
     else:
-        ver = parse_version(lts_text)
-        if ver is None:
-            print("parse failed, skip")
+        lts_value = read_version(lts_text, kernel_ver, lts_label)
+        old_lts = data.get("lts")
+        if old_lts != lts_value:
+            changed = True
+            print(f"-> {lts_value} (was {old_lts})")
         else:
-            version, patchlevel, sublevel = ver
-            lts_value = f"{version}.{patchlevel}.{sublevel}"
-            old_lts = data.get("lts")
-            if old_lts != lts_value:
-                changed = True
-                print(f"-> {lts_value} (was {old_lts})")
-            else:
-                print(f"-> {lts_value} (unchanged)")
-            data["lts"] = lts_value
+            print(f"-> {lts_value} (unchanged)")
+        data["lts"] = lts_value
 
     # 保存
     data["entries"] = entries
