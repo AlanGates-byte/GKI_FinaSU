@@ -1969,7 +1969,7 @@ jobs:
                 if [ "$(printf '%s\n' "6.12" "$KVER_NUM" | sort -V | head -1)" = "6.12" ]; then
                   LTO_FLAG="--lto=none"
                 fi
-                tools/bazel build --disk_cache=/home/runner/.cache/bazel --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
+                tools/bazel build --disk_cache=/home/runner/.cache/bazel --kbuild_symtypes --config=fast $LTO_FLAG $FRAG_FLAG //common:kernel_aarch64_dist || exit 1
                 strings ./bazel-bin/common/kernel_aarch64/Image | grep 'Linux version'
               fi
 
@@ -2137,6 +2137,26 @@ jobs:
           path: "AnyKernel3-package/*"
           if-no-files-found: error
           compression-level: 9
+      - name: Collect KMI Debug Information
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/kmi-debug"
+
+          find . -type f \( \
+            -name 'Module.symvers' -o \
+            -name '.config' -o \
+            -name 'ksysfs.symtypes' -o \
+            -name 'version.symtypes' \
+          \) -exec cp --parents {} \
+            "$GITHUB_WORKSPACE/kmi-debug/" \;
+
+      - name: Upload KMI Debug Information
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kmi-debug
+          path: kmi-debug/
+          include-hidden-files: true
 
       - name: 上传全部构建产物
         if: inputs.artifact_upload_mode == '上传全部'
