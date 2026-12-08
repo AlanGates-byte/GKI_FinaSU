@@ -1908,8 +1908,8 @@ jobs:
               fi
             fi
           fi
-       - name: Fix KEXEC KMI visibility
-         run: |
+      - name: Fix KEXEC KMI visibility
+        run: |
            FILE="kernel/ksysfs.c"
 
            test -f "$FILE"
