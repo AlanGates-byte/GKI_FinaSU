@@ -1908,13 +1908,18 @@ jobs:
               fi
             fi
           fi
-      - name: Fix KEXEC KMI visibility
-        run: |
+       - name: Fix KEXEC KMI visibility
+         run: |
+           FILE="kernel/ksysfs.c"
+
+           test -f "$FILE"
+           grep -q '^#include <linux/kexec.h>$' "$FILE"
+
            sed -i '/^#include <linux\/kexec.h>$/c\
            #ifndef __GENKSYMS__\n#include <linux/kexec.h>\n#endif' \
-           kernel/ksysfs.c
+           "$FILE"
 
-           git diff -- kernel/ksysfs.c   
+           git diff -- "$FILE"
       - name: 编译内核
         id: compile_kernel
         uses: nick-fields/retry@v4
