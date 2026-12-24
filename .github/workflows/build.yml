@@ -1948,6 +1948,13 @@ jobs:
               fi
             fi
           fi
+      - name: Relax KMI CRC checks
+        if: inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}/common
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/patch-kmi-crc.sh"
+          grep -n -B4 -A4 'linux/kexec.h' kernel/ksysfs.c
           
       - name: 编译内核
         id: compile_kernel
