@@ -1186,10 +1186,15 @@ jobs:
           # 平台补丁：源码、Kconfig/Makefile 接线、lockdep API 三者齐备才算已集成。
           if ntsync_wired && ntsync_has_lockdep_api; then
             echo "NTSync 已集成，跳过平台补丁"
+          elif ! wget --timeout=20 --tries=3 -O "${NTSYNC_PATCH}.patch" "${NTSYNC_PATCH_URL}/${NTSYNC_PATCH}.patch"; then
+            rm -f -- "${NTSYNC_PATCH}.patch"
+            if [ "$NTSYNC_PATCH" = "ntsync_compat_android14-6.1" ] && ntsync_has_lockdep_api; then
+              echo "::notice::NTSync 平台补丁下载失败，使用本地接线"
+              ntsync_wire_misc || ntsync_fail "NTSync 本地平台接线失败"
+            else
+              ntsync_fail "NTSync 平台补丁下载失败，无法确认兼容条件"
+            fi
           else
-            wget -q "${NTSYNC_PATCH_URL}/${NTSYNC_PATCH}.patch" ||
-              ntsync_fail "NTSync 平台补丁 ${NTSYNC_PATCH}.patch 下载失败"
-
             # 先 dry-run：补丁一旦部分应用（lockdep.c 改了、lockdep.h 没改）内核就无法编译，
             # 因此只在能完整应用时才真正落盘，否则整体走本地接线/兼容层。
             if patch --batch --forward --dry-run -p1 < "${NTSYNC_PATCH}.patch" > /tmp/ntsync_platform.log 2>&1; then
@@ -1222,16 +1227,9 @@ jobs:
           ntsync_wired || ntsync_wire_misc || ntsync_fail "NTSync 平台接线不完整（Kconfig/Makefile）"
 
           cd ..
-
-          # 配置路径
-          CONFIG_PATH="./common/arch/arm64/configs/gki_defconfig"
-          echo "正在检查并启用 CONFIG_NTSYNC..."
-
-          # 移除未启用标记，再追加启用项，保证重复运行时保持幂等。
-          sed -i '/CONFIG_NTSYNC is not set/d' "$CONFIG_PATH"
-          if ! grep -q "^CONFIG_NTSYNC=y" "$CONFIG_PATH"; then
-            echo "CONFIG_NTSYNC=y" >> "$CONFIG_PATH"
-            echo "✅ 已成功启用 CONFIG_NTSYNC"
+          bash ./common/scripts/config --file "$CONFIG_PATH" --enable NTSYNC
+          grep -qx 'CONFIG_NTSYNC=y' "$CONFIG_PATH" || ntsync_fail "NTSync 配置写入校验失败"
+          echo "✅ 已成功启用 CONFIG_NTSYNC"
           else
             echo "✅ CONFIG_NTSYNC 已处于启用状态"
           fi
