@@ -1746,6 +1746,7 @@ jobs:
           CONFIG_KEXEC=y
           CONFIG_KEXEC_FILE=y
           CONFIG_PROC_CHILDREN=y
+          CONFIG_USER_NS=y
           EOF
 
           # 6.18 的 modpost 只要带 -u（TRIM_UNUSED_KSYMS 白名单）就把所有导出符号
