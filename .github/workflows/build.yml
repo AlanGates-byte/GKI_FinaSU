@@ -1227,8 +1227,10 @@ jobs:
           ntsync_wired || ntsync_wire_misc || ntsync_fail "NTSync 平台接线不完整（Kconfig/Makefile）"
 
           cd ..
-          bash ./common/scripts/config --file "$CONFIG_PATH" --enable NTSYNC
-          grep -qx 'CONFIG_NTSYNC=y' "$CONFIG_PATH" || ntsync_fail "NTSync 配置写入校验失败"
+          test -f "$DEFCONFIG" || ntsync_fail "defconfig 不存在"
+          sed -i '/^CONFIG_NTSYNC=/d; /^# CONFIG_NTSYNC is not set$/d' "$DEFCONFIG"
+          printf '\nCONFIG_NTSYNC=y\n' >> "$DEFCONFIG"
+          grep -qx 'CONFIG_NTSYNC=y' "$DEFCONFIG" || ntsync_fail "NTSync 配置写入失败"
           echo "✅ 已成功启用 CONFIG_NTSYNC"
           else
             echo "✅ CONFIG_NTSYNC 已处于启用状态"
