@@ -1223,19 +1223,15 @@ jobs:
             fi
           fi
 
-          # 兜底：部分版本的平台补丁只改 Kconfig（如 6.12 仅摘 BROKEN），Makefile 接线需在此确保。
-          ntsync_wired || ntsync_wire_misc || ntsync_fail "NTSync 平台接线不完整（Kconfig/Makefile）"
+          # 确保 Kconfig/Makefile 接线完整
+          ntsync_wired || ntsync_wire_misc || ntsync_fail "NTSync 平台接线不完整"
 
-          cd ..
           test -f "$DEFCONFIG" || ntsync_fail "defconfig 不存在"
           sed -i '/^CONFIG_NTSYNC=/d; /^# CONFIG_NTSYNC is not set$/d' "$DEFCONFIG"
           printf '\nCONFIG_NTSYNC=y\n' >> "$DEFCONFIG"
           grep -qx 'CONFIG_NTSYNC=y' "$DEFCONFIG" || ntsync_fail "NTSync 配置写入失败"
-          echo "✅ 已成功启用 CONFIG_NTSYNC"
-          else
-            echo "✅ CONFIG_NTSYNC 已处于启用状态"
-          fi
 
+          echo "✅ 已成功启用 CONFIG_NTSYNC"
           echo "=== NTSync 补丁与配置注入完成 ==="
 
       - name: 应用 Unicode 绕过修复
